@@ -1,0 +1,4 @@
+cryptography>=46
+Pillow>=11
+pywin32>=308
+qrcode==8.2

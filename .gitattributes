@@ -1,0 +1,10 @@
+* text=auto
+*.java text eol=lf
+*.py text eol=lf
+*.pyw text eol=lf
+*.md text eol=lf
+*.jar binary
+*.bat text eol=crlf
+*.cmd text eol=crlf
+gradlew text eol=lf
+known_hosts text eol=lf

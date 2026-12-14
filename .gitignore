@@ -1,0 +1,27 @@
+# Local releases and previews
+*.apk
+*.aab
+*.idsig
+*.new
+/预览-*/
+/Gemma4-*
+/启动随问.cmd
+
+# Environment-specific helpers and dependencies
+/android/build.py
+/desktop/qrcode.zip
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+*.log
+*.bin
+*.p12
+*.pem
+*.key
+*.jks
+*.keystore
+*.properties.local
+Thumbs.db
+.DS_Store

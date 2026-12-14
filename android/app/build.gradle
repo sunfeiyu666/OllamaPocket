@@ -1,0 +1,36 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace = 'cn.suiwen.mobile'
+    compileSdk = 37
+
+    defaultConfig {
+        applicationId = 'cn.suiwen.mobile'
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 10
+        versionName = '1.9'
+        manifestPlaceholders = [appLabel: '随问']
+    }
+
+    buildTypes {
+        debug {
+            applicationIdSuffix = '.debug'
+            manifestPlaceholders = [appLabel: '随问 · 调试']
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'com.google.zxing:core:3.5.3'
+    implementation 'io.noties.markwon:core:4.6.2'
+    implementation 'com.atlassian.commonmark:commonmark-ext-gfm-tables:0.13.0'
+    implementation 'io.noties.markwon:ext-strikethrough:4.6.2'
+}
