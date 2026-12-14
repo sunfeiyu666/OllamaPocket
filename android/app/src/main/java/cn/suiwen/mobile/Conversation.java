@@ -6,6 +6,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.*;
 
 final class Conversation {
+    String id = UUID.randomUUID().toString();
     final JSONArray messages;
     long updated;
     String name = "";
@@ -17,6 +18,7 @@ final class Conversation {
     private Conversation(JSONArray legacy) { messages = legacy; }
 
     private Conversation(JSONObject record) throws JSONException {
+        id = record.optString("id",id);
         messages = record.getJSONArray("messages");
         updated = record.optLong("updated");
         name = record.optString("name");
@@ -39,7 +41,7 @@ final class Conversation {
         JSONArray records = new JSONArray();
         try {
             for (Conversation item : all) {
-                records.put(new JSONObject().put("messages", item.messages)
+                records.put(new JSONObject().put("id",item.id).put("messages", item.messages)
                         .put("updated", item.updated).put("name", item.name)
                         .put("role", item.role == null ? null : item.role.record()));
             }
@@ -54,6 +56,15 @@ final class Conversation {
         JSONObject first = messages.optJSONObject(0);
         if (first == null) return "新对话";
         return first.optString("content").replace('\n', ' ').trim();
+    }
+
+    Conversation branch(int before) throws JSONException {
+        if (before<0 || before>=messages.length() || before%2!=0) throw new IllegalArgumentException();
+        Conversation fork=new Conversation();
+        fork.role=role;
+        fork.name="分支 · "+title().substring(0,Math.min(32,title().length()));
+        for(int i=0;i<before;i++) fork.messages.put(new JSONObject(messages.getJSONObject(i).toString()));
+        return fork;
     }
 
     private ZonedDateTime local() {

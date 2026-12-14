@@ -13,6 +13,15 @@ final class Relay {
     private final byte[] key;
     private final SecureRandom random = new SecureRandom();
     volatile String base;
+    private volatile long route;
+    private volatile HttpURLConnection activeStream;
+
+    // Wake backoff and release only the obsolete read. The generation continues on the PC.
+    void networkChanged(java.util.concurrent.Executor executor) {
+        HttpURLConnection old=activeStream;
+        route++;
+        if(old!=null) executor.execute(old::disconnect);
+    }
     private static final String SERVER = "https://[a-z0-9-]+(?:\\.app)?\\.lhr\\.life";
 
     Relay(String code, String address) {
@@ -52,7 +61,7 @@ final class Relay {
         return new JSONObject(new String(cipher.doFinal(raw, 12, raw.length-12), StandardCharsets.UTF_8));
     }
 
-    private static final long RECOVERY_MS = 90000;
+    private static final long RECOVERY_MS = 150000;
     private static final int[] DELAYS = {400, 900, 1800, 3000, 5000, 7000};
     private static final class HttpFailure extends IOException {
         final int status;
@@ -99,7 +108,7 @@ final class Relay {
     private static boolean retryable(Exception problem) {
         if (problem instanceof HttpFailure) {
             int status = ((HttpFailure)problem).status;
-            return status == 403 || status == 404 || status == 408 || status == 410 ||
+            return status==-1 || (status>=300 && status<400) || status == 403 || status == 404 || status == 408 || status == 410 ||
                    status == 429 || status >= 500;
         }
         return problem instanceof IOException;
@@ -108,6 +117,7 @@ final class Relay {
     static final class Transfer {
         final JSONObject start;
         final JSONObject poll;
+        final StreamBuffer buffer=new StreamBuffer();
         final boolean resumable;
         boolean accepted;
         boolean canRetry;
@@ -133,7 +143,7 @@ final class Relay {
 
     private HttpURLConnection connection(String url, int timeout) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setRequestProperty("User-Agent", "Suiwen/1.9");
+        c.setRequestProperty("User-Agent", "Suiwen/2.0");
         c.setInstanceFollowRedirects(false);
         c.setUseCaches(false);
         c.setConnectTimeout(6500);
@@ -177,6 +187,7 @@ final class Relay {
     }
 
     interface Listener {
+        default void metrics(JSONObject values) {}
         void reconnecting(int attempt);
         void connected(String target, boolean restored);
         void update(String text, String thinking, boolean done);
@@ -188,12 +199,14 @@ final class Relay {
             throws Exception {
         JSONObject request = new JSONObject((transfer.accepted ? transfer.poll : transfer.start).toString());
         if (transfer.resumable && !transfer.accepted) request.put("ack", true);
+        if (transfer.accepted) request.put("cursor",transfer.buffer.cursor());
         String requestId = id();
         request.put("stream", 1).put("id", requestId).put("ts", System.currentTimeMillis()/1000);
         byte[] raw = seal(request);
-        HttpURLConnection c = connection(target + "/chat", 20000);
+        HttpURLConnection c = connection(target + "/chat", 15000);
         c.setRequestProperty("Accept", "text/event-stream");
         c.setRequestProperty("Accept-Encoding", "identity");
+        activeStream=c;
         try {
             writeRequest(c, raw);
             int status = c.getResponseCode();
@@ -207,13 +220,12 @@ final class Relay {
                 base = target;
                 transfer.received(target, listener);
                 if (ack.has("done")) {
+                    if(ack.optBoolean("done")) listener.metrics(ack.optJSONObject("metrics"));
                     listener.update(ack.optString("text"),ack.optString("thinking"),ack.getBoolean("done"));
                     if (ack.getBoolean("done")) return "";
                 }
                 return null;
             }
-            StringBuilder text = new StringBuilder(), thinking = new StringBuilder();
-
             int seq = 0;
             try (BufferedInputStream in = new BufferedInputStream(c.getInputStream())) {
                 ByteArrayOutputStream line = new ByteArrayOutputStream();
@@ -235,38 +247,43 @@ final class Relay {
                     base = target;
                     transfer.received(target, listener);
                     if (!frame.optString("error").isEmpty()) return frame.getString("error");
-                    String answer = frame.getString("text"), thought = frame.getString("thinking");
-
-                    text.append(answer);
-                    thinking.append(thought);
-                    if (text.length() + thinking.length() > 256000) throw new IOException("响应过长");
+                    transfer.buffer.accept(frame,seq==1);
                     boolean done = frame.getBoolean("done");
+                    if(done) listener.metrics(frame.optJSONObject("metrics"));
 
-                    if (done || !answer.isEmpty() || !thought.isEmpty()) {
-                        listener.update(text.toString(), thinking.toString(), done);
+                    if (done || !frame.getString("text").isEmpty() || !frame.getString("thinking").isEmpty()) {
+                        listener.update(transfer.buffer.answer(),transfer.buffer.thoughts(),done);
                     }
                     if (done) return "";
                 }
             }
             return "";
-        } finally { c.disconnect(); }
+        } finally {
+            activeStream=null;
+            c.disconnect();
+        }
     }
 
     String generate(Transfer transfer, Listener listener, java.util.function.BooleanSupplier live)
             throws Exception {
         transfer.canRetry = false;
         long lostAt = 0, lastRefresh = 0;
-        int failures = 0;
+        int failures = 0, healthyPolls = 0;
+        long lastRoute=route;
+        String candidate=null;
         boolean useStream = transfer.start.optInt("stream") == 1;
         boolean immediate = true;
         while (live.getAsBoolean()) {
             long before = android.os.SystemClock.elapsedRealtime();
-            boolean refresh = failures >= 2
-                    && (lastRefresh == 0 || before-lastRefresh >= 12000);
+            long network=route;
+            boolean refresh = network!=lastRoute || (failures >= 1
+                    && (lastRefresh == 0 || before-lastRefresh >= 5000));
+            lastRoute=network;
             if (refresh) lastRefresh = before;
             long receivedBefore = transfer.receivedAt;
             try {
-                String target = address(refresh);
+                if(refresh || candidate==null) candidate=address(refresh);
+                String target=candidate;
                 if (!live.getAsBoolean()) return "";
                 if (useStream && (!transfer.accepted || transfer.resumable)) {
                     String result = stream(target, transfer, listener, live);
@@ -284,17 +301,26 @@ final class Relay {
                 if (!snapshot.optString("error").isEmpty()) return snapshot.getString("error");
                 transfer.received(target, listener);
                 boolean done = snapshot.getBoolean("done");
+                transfer.buffer.accept(snapshot,true);
+                if(done) listener.metrics(snapshot.optJSONObject("metrics"));
                 listener.update(snapshot.optString("text"), snapshot.optString("thinking"), done);
                 if (done) return "";
                 failures = 0;
                 lostAt = 0;
                 immediate = false;
+                if(!useStream && transfer.resumable && transfer.start.optInt("stream")==1
+                        && ++healthyPolls>=4) {
+                    useStream=true;
+                    transfer.recoveries=0;
+                    healthyPolls=0;
+                }
                 // Stay below the bridge's per-minute request limit on the fallback path.
                 long wait = 350 - (android.os.SystemClock.elapsedRealtime() - before);
                 if (wait > 0) Thread.sleep(wait);
             } catch (Exception failure) {
                 if (!live.getAsBoolean()) return "";
-                if (!retryable(failure) || Thread.currentThread().isInterrupted()) throw failure;
+                if ((!retryable(failure) && route==network) || Thread.currentThread().isInterrupted()) throw failure;
+                healthyPolls=0;
                 long now = android.os.SystemClock.elapsedRealtime();
                 if (lostAt == 0 || transfer.receivedAt > receivedBefore) {
                     lostAt = now;
@@ -305,13 +331,16 @@ final class Relay {
                     throw failure;
                 }
                 // After two broken streams, use complete snapshots for this job.
-                if (++transfer.recoveries >= 2) useStream = false;
+                if (route!=network) {
+                    useStream=transfer.start.optInt("stream")==1;
+                    transfer.recoveries=0;
+                } else if (++transfer.recoveries >= 2) useStream = false;
                 transfer.recovering = true;
                 immediate = true;
                 listener.reconnecting(++failures);
                 long delay = DELAYS[Math.min(failures-1, DELAYS.length-1)];
                 long wake = now + Math.min(delay, RECOVERY_MS - (now-lostAt));
-                while (live.getAsBoolean()) {
+                while (live.getAsBoolean() && route==network) {
                     long left = wake-android.os.SystemClock.elapsedRealtime();
                     if (left <= 0) break;
                     Thread.sleep(Math.min(left, 200));
@@ -347,6 +376,7 @@ final class Relay {
         String requestId = id();
         JSONObject message = new JSONObject(body.toString());
         message.remove("stream");
+        if("models".equals(message.optString("op"))) message.put("client",2);
         message.put("id",requestId).put("ts",System.currentTimeMillis()/1000);
         int timeout = "warm".equals(body.optString("op")) ? 95000 : 20000;
         JSONObject reply = open("reply", fetch(target + "/chat", seal(message), timeout));
@@ -356,11 +386,14 @@ final class Relay {
     }
 
     JSONObject call(JSONObject body) throws Exception {
+        String candidate=null;
         for (int attempt=0; ; attempt++) {
             try {
-                return exchange(address(attempt == 1),body);
+                if(candidate==null || attempt==1 || attempt==3) candidate=address(attempt>0);
+                return exchange(candidate,body);
             } catch (Exception error) {
-                if (attempt >= 2 || !retryable(error) || "warm".equals(body.optString("op"))) throw error;
+                int retries="models".equals(body.optString("op"))?3:2;
+                if (attempt >= retries || !retryable(error) || "warm".equals(body.optString("op"))) throw error;
                 Thread.sleep(DELAYS[attempt]);
             }
         }

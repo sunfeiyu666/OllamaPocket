@@ -22,6 +22,8 @@ public class MainActivity extends Activity {
     private final ExecutorService workers=Executors.newFixedThreadPool(3);
     private final List<String> models=new ArrayList<>();
     private Vault vault;
+    Archive archive;
+    private Backups backups;
     private Relay relay;
     private String code="", model="", savedAddress="";
     List<Conversation> history=new ArrayList<>();
@@ -40,6 +42,65 @@ public class MainActivity extends Activity {
     private Object selectedThink;
     private boolean streamAvailable, warm;
     private boolean resumable;
+    private boolean tuningAvailable, connecting, foreground, watching;
+    private long lastCheck;
+    private int failures;
+    private android.net.Network previousNetwork;
+    private boolean networkLost;
+    private final Handler networkHandler=new Handler(Looper.getMainLooper());
+    private final Runnable reconnect=()->{
+        if(foreground && relay!=null && this.input!=null && this.active.isEmpty() && !connecting) refresh();
+    };
+    private final android.net.ConnectivityManager.NetworkCallback networks=
+            new android.net.ConnectivityManager.NetworkCallback() {
+        @Override public void onAvailable(android.net.Network network) {
+            networkHandler.post(()->{
+                if(!foreground) return;
+                boolean changed=networkLost || (previousNetwork!=null && !previousNetwork.equals(network));
+                networkLost=false;
+                previousNetwork=network;
+                if(changed && relay!=null && !active.isEmpty()) relay.networkChanged(workers);
+                if(changed || failures>0 || SystemClock.elapsedRealtime()-lastCheck>15000)
+                    scheduleRefresh(500);
+            });
+        }
+        @Override public void onLost(android.net.Network network) {
+            networkHandler.post(()->{
+                if(previousNetwork!=null && !previousNetwork.equals(network)) return;
+                networkLost=true;
+                if(foreground && input!=null && active.isEmpty()) {
+                    failures=Math.max(failures,1);
+                    status.setText("网络切换中…");
+                    scheduleRefresh(2000);
+                }
+            });
+        }
+    };
+
+    private void scheduleRefresh(long delay) {
+        networkHandler.removeCallbacks(reconnect);
+        if(foreground && input!=null) networkHandler.postDelayed(reconnect,delay);
+    }
+    @Override protected void onStart() {
+        super.onStart();
+        foreground=true;
+        if(!watching) {
+            try {
+                getSystemService(android.net.ConnectivityManager.class).registerDefaultNetworkCallback(networks);
+                watching=true;
+            } catch(RuntimeException unavailable) { watching=false; }
+        }
+        if(failures>0 || SystemClock.elapsedRealtime()-lastCheck>45000) scheduleRefresh(600);
+    }
+    @Override protected void onStop() {
+        foreground=false;
+        networkHandler.removeCallbacks(reconnect);
+        if(watching) {
+            getSystemService(android.net.ConnectivityManager.class).unregisterNetworkCallback(networks);
+            watching=false;
+        }
+        super.onStop();
+    }
     private LiveReply interrupted, running;
     private String activePrompt="";
     private boolean paced=true;
@@ -118,7 +179,7 @@ public class MainActivity extends Activity {
         v.animate().alpha(1).translationY(0).setDuration(220)
             .setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f)).start();
     }
-    private void toast(String value) { Toast.makeText(this,value,Toast.LENGTH_LONG).show(); }
+    void toast(String value) { Toast.makeText(this,value,Toast.LENGTH_LONG).show(); }
     private void onScreen(Runnable r) {
         runOnUiThread(() -> { if (!isFinishing() && !isDestroyed()) r.run(); });
     }
@@ -148,10 +209,33 @@ public class MainActivity extends Activity {
             });
         }
         setContentView(frame);
+        drawer.enableChat(false);
+        add(root,text("正在打开本地记录…",16,MUTED,false),32);
+        Archive.DISK.execute(()->{
+            try {
+                vault=new Vault(this);
+                Archive data=new Archive(this,vault,()->onScreen(()->toast("写入失败，请检查空间并及时备份")));
+                data.open();
+                List<Conversation> chats=ChatRecords.conversations(data.snapshot());
+                runOnUiThread(()->{
+                    if(isFinishing() || isDestroyed()) { data.close(); return; }
+                    archive=data;
+                    openChats(chats);
+                });
+            } catch(Exception e) { onScreen(this::storageError); }
+        });
+    }
+    private void storageError() {
+        root.removeAllViews();
+        add(root,text("无法读取本机数据。请解锁手机并检查可用空间。",16,INK,false),32);
+        add(root,button("重新打开",true,v->recreate()),12);
+    }
+    private void openChats(List<Conversation> chats) {
+        root.removeAllViews();
         try {
-            vault=new Vault(this);
+            backups=new Backups(this,vault,archive);
             library=new RoleLibrary(this,vault);
-            loadHistories();
+            loadHistories(chats);
             model=vault.read("model","");
             preferences=new JSONObject(vault.read("thinking","{}"));
             warm=Boolean.parseBoolean(vault.read("preheat","false"));
@@ -165,24 +249,13 @@ public class MainActivity extends Activity {
                 refresh();
             } else pair();
         } catch(Exception ex) {
-            if(vault==null) {
-                add(root,text("无法打开手机安全存储，请解锁手机后重试。",17,INK,false),20);
-            } else { pair(); toast("请重新配对电脑"); }
+            storageError();
         }
     }
-    private void loadHistories() throws Exception {
-        String mixed=vault.read("history","");
-        if(!mixed.isEmpty()) {
-            regularHistory=new ArrayList<>();
-            roleHistory=new ArrayList<>();
-            for(Conversation chat:Conversation.read(mixed)) {
-                (chat.role==null?regularHistory:roleHistory).add(chat);
-            }
-            vault.splitHistory(Conversation.encode(regularHistory),Conversation.encode(roleHistory));
-        } else {
-            regularHistory=Conversation.read(vault.read("history.normal","[]"));
-            roleHistory=Conversation.read(vault.read("history.roles","[]"));
-        }
+    private void loadHistories(List<Conversation> chats) throws Exception {
+        regularHistory=new ArrayList<>();
+        roleHistory=new ArrayList<>();
+        for(Conversation c:chats) (c.role==null?regularHistory:roleHistory).add(c);
         library.prepareImages(roleHistory);
         roleMode=Boolean.parseBoolean(vault.read("roleMode","false"));
         history=roleMode?roleHistory:regularHistory;
@@ -206,6 +279,7 @@ public class MainActivity extends Activity {
         add(card,text("电脑上打开「随问」，选择「手机配对」，然后用本机扫描二维码。",16,MUTED,false),10);
         add(card,button("扫码配对",true,v -> scan()),30);
         add(card,button("手动输入配对码",false,v -> manual()),8);
+        add(card,button("备份与恢复",false,v -> backupMenu()),4);
         status=text("",14,GREEN,false);
         status.setGravity(Gravity.CENTER);
         add(card,status,12);
@@ -230,6 +304,7 @@ public class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int req,int result,Intent data) {
         super.onActivityResult(req,result,data);
+        if(backups!=null && backups.result(req,result,data)) return;
         if(req==RoleImages.PICK) {
             if(library!=null) library.images.result(result,data);
             return;
@@ -261,6 +336,10 @@ public class MainActivity extends Activity {
         refresh(null);
     }
     private void refresh(String scanned) {
+        if(relay==null) return;
+        connecting=true;
+        lastCheck=SystemClock.elapsedRealtime();
+        networkHandler.removeCallbacks(reconnect);
         int current=++attempt;
         warmAttempt++;
         Relay client=relay;
@@ -275,11 +354,14 @@ public class MainActivity extends Activity {
                 for(int i=0;i<items.length();i++) choices.add(items.getString(i));
                 onScreen(()->{
                     if(current!=attempt) return;
+                    connecting=false;
+                    failures=0;
+                    tuningAvailable=result.optInt("tuning")==1;
                     savedAddress=client.base;
                     store("connection",code+"|"+savedAddress);
                     models.clear();
                     models.addAll(choices);
-                    if(!models.contains(model)) {
+                    if(!result.optBoolean("offline") && !models.contains(model)) {
                         model=models.isEmpty()?"":models.get(0);
                         for(String option:models) if(option.contains("IamLucif3r/Qwen3-4B")) model=option;
                     }
@@ -292,21 +374,36 @@ public class MainActivity extends Activity {
                     showModes();
                     selector.setText(model.isEmpty()?"选择模型":shortName(model));
                     if(active.isEmpty()) status.setText(models.isEmpty()?"没有可用模型，点此刷新":"●  电脑已连接");
+                    if(result.optBoolean("offline")) {
+                        if(active.isEmpty()) status.setText("已配对 · 请启动 Ollama");
+                        failures=1;
+                        scheduleRefresh(15000);
+                    }
                     if(scanned!=null) toast("电脑地址已更新");
                     updateSend();
-                    warmModel();
+                    if(!result.optBoolean("offline")) warmModel();
                 });
             } catch(Exception error) {
                 onScreen(()->{
                     if(current!=attempt) return;
-                    if(active.isEmpty()) status.setText(input==null?Relay.describe(error):"连接失败 · 点此重试");
-                    if(input!=null && active.isEmpty()) toast(Relay.describe(error));
+                    connecting=false;
+                    if(active.isEmpty()) status.setText(input==null?Relay.describe(error):"正在等待重连 · 点此重试");
+                    if(input!=null && active.isEmpty()) {
+                        if(++failures==1) toast(Relay.describe(error));
+                        scheduleRefresh(Math.min(60000L,3000L<<Math.min(5,failures-1)));
+                    }
                     if(input!=null) updateSend();
                 });
             }
         });
     }
     boolean streaming() { return streamAvailable; }
+    boolean monitor() { return Boolean.parseBoolean(archive.get("monitor","false")); }
+    void tune() { ModelSettings.open(this,model,tuningAvailable); }
+    void settingsChanged() {
+        if(interrupted==null) render();
+        toast("设置已保存");
+    }
     boolean paced() { return paced; }
     void setPaced(boolean enabled) {
         paced=enabled;
@@ -628,7 +725,7 @@ public class MainActivity extends Activity {
     void applyRole(Persona role) {
         if(!idle() || current.role==null) return;
         current.role=role;
-        persist();
+        persist(current);
         render();
     }
 
@@ -677,6 +774,9 @@ public class MainActivity extends Activity {
     }
 
     void unpair() {
+        connecting=tuningAvailable=false;
+        networkHandler.removeCallbacks(reconnect);
+        failures=0;
         follow.cancel();
         attempt++;
         vault.forget();
@@ -695,30 +795,37 @@ public class MainActivity extends Activity {
     void deleteChat(Conversation item) {
         if(item==current && !idle()) return;
         history.remove(item);
+        if(item==lastRegular) lastRegular=history.isEmpty()?new Conversation():history.get(0);
         if(item==lastRole) lastRole=history.isEmpty()?null:history.get(0);
         if(item==current) newChat();
         else refreshLibrary();
-        persist();
+        archive.put("chat/"+item.id,null);
         panel.refresh();
     }
 
     void clearHistory() {
         if(!idle()) return;
+        Map<String,String> removed=new HashMap<>();
+        for(Conversation item:history) removed.put("chat/"+item.id,null);
         history.clear();
         if(roleMode) lastRole=null;
+        else lastRegular=new Conversation();
         newChat();
-        persist();
+        archive.change(removed);
         panel.refresh();
     }
 
-    void persist() { store(roleMode?"history.roles":"history.normal",Conversation.encode(history)); }
+    void persist(Conversation chat) {
+        if(chat.messages.length()>0) archive.put("chat/"+chat.id,ChatRecords.encode(chat));
+    }
+
+    void backupMenu() { backups.show(); }
 
     private void saveChat() {
         current.updated=System.currentTimeMillis();
         history.remove(current);
         history.add(0,current);
-        while(history.size()>30) history.remove(history.size()-1);
-        persist();
+        persist(current);
         if(drawer.visible()) panel.refresh();
     }
 
@@ -765,6 +872,7 @@ public class MainActivity extends Activity {
         input.setHint(role==null?"给随问发消息":"给"+role.name+"发消息");
         if(role!=null) {
             add(transcript,library.detail(role),5);
+            add(transcript,action("长期记忆",v->memory("")),3);
             if(!role.greeting.isEmpty()) bubble(role.greeting,false,false);
         }
         if(current.messages.length()==0 && role==null) {
@@ -795,12 +903,106 @@ public class MainActivity extends Activity {
                 JSONObject m=current.messages.optJSONObject(i);
                 TextView body=bubble(m.optString("content"),"user".equals(m.optString("role")),false,
                         m.optString("roleStatus"));
+                messageTools(body,i,m);
                 String saved=m.optString("thinking");
                 if(!saved.isEmpty()) thoughtPanel(body,true).show(saved,true);
             }
             bottom(false);
         }
         enter(transcript,10);
+    }
+
+    private TextView action(String title,View.OnClickListener click) {
+        TextView control=text(title,13,GREEN,false);
+        control.setGravity(Gravity.CENTER);
+        control.setMinHeight(dp(40));
+        control.setPadding(dp(9),0,dp(9),0);
+        control.setBackground(ripple(Color.TRANSPARENT,12));
+        control.setOnClickListener(click);
+        return control;
+    }
+
+    private void messageTools(TextView body,int index,JSONObject message) {
+        boolean user=index%2==0;
+        LinearLayout parent=(LinearLayout)body.getParent();
+        LinearLayout row=layout(LinearLayout.HORIZONTAL);
+        row.addView(action("编辑",v->editMessage(index,message.optString("content"))));
+        if(!user) row.addView(action("重新生成",v->branch(index-1,
+                current.messages.optJSONObject(index-1).optString("content"))));
+        if(current.role!=null) row.addView(action("记住",v->memory(message.optString("content"))));
+        if(!user && parent.getChildAt(parent.getChildCount()-1) instanceof LinearLayout) {
+            LinearLayout copy=(LinearLayout)parent.getChildAt(parent.getChildCount()-1);
+            parent.removeView(copy);
+            HorizontalScrollView bar=new HorizontalScrollView(this);
+            bar.setHorizontalScrollBarEnabled(false);
+            copy.addView(row);
+            bar.addView(copy);
+            parent.addView(bar,-1,-2);
+        } else parent.addView(row,-2,-2);
+        String stats=message.optString("stats");
+        if(!stats.isEmpty() && monitor()) add(parent,text(stats,12,MUTED,false),1);
+    }
+
+    private void editMessage(int index,String content) {
+        if(!idle()) return;
+        EditText field=new EditText(this);
+        field.setText(content);
+        field.setMaxLines(9);
+        field.setMinLines(2);
+        field.setGravity(Gravity.TOP);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("编辑消息")
+                .setMessage("原对话和后续记录保留，修改会另存为分支。")
+                .setView(field).setNegativeButton("取消",null)
+                .setPositiveButton(index%2==0?"修改并发送":"保存分支",null).show();
+        dialog.getButton(-1).setOnClickListener(v->{
+            String value=field.getText().toString().trim();
+            if(value.isEmpty() || (index%2==0 && value.length()>12000)) {
+                field.setError("请检查消息长度"); return;
+            }
+            dialog.dismiss();
+            branch(index,value);
+        });
+    }
+
+    private void branch(int index,String content) {
+        if(!idle()) return;
+        try {
+            int start=index-index%2;
+            Conversation fork=current.branch(start);
+            if(index%2==0) {
+                fork.draft=content;
+                switchChat(fork);
+                submit();
+            } else {
+                fork.messages.put(message("user",current.messages.getJSONObject(start).getString("content")));
+                fork.messages.put(message("assistant",content));
+                switchChat(fork);
+                saveChat();
+            }
+        } catch(JSONException e) { toast("无法读取这条消息"); }
+    }
+
+    private void memory(String proposed) {
+        if(!idle() || current.role==null) return;
+        String key="memory/"+current.role.id;
+        String old=archive.get(key,"");
+        EditText field=new EditText(this);
+        field.setMinLines(4);
+        field.setMaxLines(9);
+        field.setGravity(Gravity.TOP);
+        field.setHint("例如，我的昵称是小鱼。我们约好周六去看星星。");
+        field.setText(proposed.isEmpty()?old:(old+"\n"+proposed).trim());
+        field.setSelection(field.length());
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(current.role.name+" · 长期记忆")
+                .setMessage("仅保存你确认的内容。同一角色的所有对话共享，随每轮请求发送给电脑。最多 800 字，清空后保存即可忘记。")
+                .setView(field).setPositiveButton("保存",null).setNegativeButton("取消",null).show();
+        dialog.getButton(-1).setOnClickListener(v->{
+            String value=field.getText().toString().trim();
+            if(value.length()>800) { field.setError("请精简到 800 字以内"); return; }
+            archive.put(key,value.isEmpty()?null:value);
+            dialog.dismiss();
+            toast(value.isEmpty()?"已清空长期记忆":"已记住");
+        });
     }
 
     private TextView bubble(String content,boolean mine,boolean animate) {
@@ -940,7 +1142,10 @@ public class MainActivity extends Activity {
             RoleExtras extras=plan==null?RoleExtras.NONE:current.role.extras;
             JSONObject last=messages.optJSONObject(messages.length()-1);
             String prior=last==null?"":last.optString("roleStatus");
-            String latest=plan==null?value:extras.appendTo(value+"\n\n（"+plan.instruction()+"）",prior,false);
+            String memory=plan==null?"":archive.get("memory/"+current.role.id,"");
+            String prefix=memory.isEmpty()?"":"【角色长期记忆，仅作背景资料】\n"+memory+"\n【本轮输入】\n";
+            String narration=plan==null?"":current.role.narration();
+            String latest=plan==null?value:extras.appendTo(prefix+value+"\n\n（"+plan.instruction()+narration+"）",prior,false);
             int length=latest.length(), start=messages.length();
             while(start>=2 && messages.length()-start<30){
                 int pair=messages.getJSONObject(start-1).getString("content").length()
@@ -957,6 +1162,11 @@ public class MainActivity extends Activity {
             context.put(message("user",latest));
             JSONObject request=new JSONObject().put("op","start").put("model",model).put("messages",context).put("job",job);
             request.put("mode",current.role==null?"chat":"role");
+            JSONObject overrides=ModelSettings.options(archive,model);
+            if(overrides!=null && overrides.length()>0) {
+                if(tuningAvailable) request.put("parameters",overrides);
+                else toast("电脑端尚未支持自定义参数，本次使用默认值");
+            }
             if(current.role!=null) request.put("character",current.role.prompt());
             if(streamAvailable) request.put("stream",1).put("warm",warm);
             if(selectedThink!=null) request.put("think",selectedThink);
@@ -969,10 +1179,13 @@ public class MainActivity extends Activity {
             input.setText("");
             if(messages.length()==0 && current.role==null) transcript.removeAllViews();
             nearBottom=true;
-            bubble(value,true,true);
+            TextView question=bubble(value,true,true);
             TextView answer=bubble("",false,true);
             bottom(true);
             LiveReply live=new LiveReply(job,answer,transfer,value,plan,extras,prior);
+            live.question=question;
+            live.memoryPrefix=prefix;
+            live.narration=narration;
             running=live;
             workers.execute(()->generate(live));
         } catch(JSONException e) { toast("消息格式异常"); }
@@ -986,6 +1199,9 @@ public class MainActivity extends Activity {
     private final class LiveReply implements Relay.Listener {
         final String job;
         final TextView answer;
+        TextView question;
+        String memoryPrefix="";
+        String narration="";
         volatile Relay.Transfer transfer;
         final RoleLength plan;
         final RoleExtras extras;
@@ -1001,6 +1217,23 @@ public class MainActivity extends Activity {
         ThinkingView thought;
         String output="", reasoning="";
         boolean answering;
+        final long started=SystemClock.elapsedRealtime();
+        long first=-1,lastSample;
+        long tokens,nanos;
+        TextView rate;
+
+        @Override public void metrics(JSONObject values) {
+            if(rate==null || values==null || values.optLong("eval_duration")<=0) return;
+            tokens+=values.optLong("eval_count");
+            nanos+=values.optLong("eval_duration");
+        }
+
+        String stats() {
+            long now=SystemClock.elapsedRealtime();
+            String time=String.format(Locale.ROOT,"首字 %.1f s · 总计 %.1f s",
+                    Math.max(0,first-started)/1000d,(now-started)/1000d);
+            return nanos>0?time+String.format(Locale.ROOT," · 推理 %.1f tok/s",tokens*1e9/nanos):time;
+        }
 
         LiveReply(String job, TextView answer, Relay.Transfer transfer, String prompt, RoleLength plan,
                   RoleExtras extras,String prior) {
@@ -1014,6 +1247,10 @@ public class MainActivity extends Activity {
             original=transfer.start;
             this.prompt=prompt;
             client=relay;
+            if(monitor()) {
+                rate=text("等待首字…",12,MUTED,false);
+                add((LinearLayout)answer.getParent(),rate,3);
+            }
             makeQueue();
         }
 
@@ -1036,7 +1273,7 @@ public class MainActivity extends Activity {
             JSONArray context=request.getJSONArray("messages");
             context.put(context.length()-1,message("user",prompt));
             context.put(message("assistant",output));
-            context.put(message("user",extras.appendTo(instruction,prior,statusOnly)));
+            context.put(message("user",extras.appendTo(memoryPrefix+instruction+(statusOnly?"":narration),prior,statusOnly)));
             int size=0;
             for(int i=0;i<context.length();i++) size+=context.getJSONObject(i).getString("content").length();
             while(size>23000 && context.length()>3) {
@@ -1044,6 +1281,7 @@ public class MainActivity extends Activity {
             }
             request.put("job",Relay.id());
             request.getJSONObject("character").put("length",length);
+            if(statusOnly) request.remove("parameters");
             if(statusOnly && request.has("think")) request.put("think",false);
             return new Relay.Transfer(request,transfer.resumable);
         }
@@ -1114,11 +1352,23 @@ public class MainActivity extends Activity {
             String thinking=previousThinking.isEmpty()?parts.thinking:
                     previousThinking+(parts.thinking.isEmpty()?"":"\n"+parts.thinking);
             boolean changed=!text.equals(output);
+            long now=SystemClock.elapsedRealtime();
+            boolean sample=rate!=null && !text.trim().isEmpty() && (first<0 || done || now-lastSample>=250);
+            if(sample) {
+                if(first<0) first=now;
+                lastSample=now;
+            }
             output=text;
             reasoning=thinking;
             onScreen(()->{
                 if(!job.equals(active)) return;
                 boolean hasAnswer=answering || !text.trim().isEmpty();
+                if(sample) {
+                    double seconds=Math.max(0.1,(now-first)/1000d);
+                    int count=RoleLength.count(text);
+                    rate.setText(seconds<0.5?count+" 字":String.format(Locale.ROOT,
+                            "已接收 %d 字 · %.1f 字/秒 · %.1f s",count,count/seconds,(now-started)/1000d));
+                }
                 if(!thinking.isEmpty()) {
                     if(thought==null) {
                         thought=thoughtPanel(answer,hasAnswer);
@@ -1227,10 +1477,17 @@ public class MainActivity extends Activity {
                 String footer=live.state.format(true);
                 copyAction(live.answer,output,footer);
                 JSONObject reply=message("assistant",output);
+                if(live.rate!=null) {
+                    ((LinearLayout)live.answer.getParent()).removeView(live.rate);
+                    reply.put("stats",live.stats());
+                }
                 if(!footer.isEmpty()) reply.put("roleStatus",footer);
                 if(!live.reasoning.isEmpty()) reply.put("thinking",live.reasoning);
                 current.messages.put(message("user",prompt));
                 current.messages.put(reply);
+                int index=current.messages.length()-1;
+                messageTools(live.question,index-1,current.messages.getJSONObject(index-1));
+                messageTools(live.answer,index,reply);
                 saveChat();
                 if(!savedAddress.equals(relay.base)){
                     savedAddress=relay.base;
@@ -1263,6 +1520,7 @@ public class MainActivity extends Activity {
         active="";
         follow.cancel();
         if(library!=null) library.images.close();
+        if(archive!=null) archive.close();
         replies.shutdown();
         workers.shutdownNow();
         super.onDestroy();

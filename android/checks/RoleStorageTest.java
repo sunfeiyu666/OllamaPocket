@@ -8,6 +8,11 @@ public final class RoleStorageTest {
     public static void main(String[] args) throws Exception {
         Persona old = Persona.read("[{\"name\":\"阿澈\",\"length\":200}]").get(0);
         assert !old.extras.hasStatus() && old.extras.custom.isEmpty();
+        assert !old.firstPerson && old.narration().contains("第三人称");
+        Persona firstPerson=new Persona(old.record().put("perspective","first")).withLength(400);
+        assert firstPerson.narration().contains("第一人称");
+        assert new Persona(firstPerson.record()).firstPerson;
+        assert firstPerson.prompt().getString("perspective").equals("first");
         JSONObject edited = new JSONObject().put("name","阿澈").put("affinity",true).put("outfit",true)
                 .put("mood",true).put("extraPrompt","每次最多变化 3 分。");
         Persona saved = Persona.read(new JSONArray().put(edited).toString()).get(0);

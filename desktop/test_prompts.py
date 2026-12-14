@@ -31,6 +31,17 @@ class PromptsTest(unittest.TestCase):
         self.assertNotIn("林栖", str(normal))
         self.assertLess(opts["temperature"], options["temperature"])
 
+    def test_perspective(self):
+        for key, word in (("first", "第一人称"), ("third", "第三人称")):
+            self.profile["perspective"] = key
+            messages, _ = PromptBuilder.build(self.command, [self.latest])
+            self.assertIn(word, messages[0]["content"])
+            self.assertIn(word, messages[-2]["content"])
+            self.assertEqual(self.latest, messages[-1])
+        self.profile["perspective"] = "invalid"
+        with self.assertRaises(ValueError):
+            PromptBuilder.build(self.command, [self.latest])
+
     def test_bad_inputs(self):
         for length in (True, 10, 1200, "80"):
             self.profile["length"] = length

@@ -10,8 +10,8 @@ android {
         applicationId = 'cn.suiwen.mobile'
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = '1.9'
+        versionCode = 11
+        versionName = '2.0'
         manifestPlaceholders = [appLabel: '随问']
     }
 
@@ -29,6 +29,8 @@ android {
 }
 
 dependencies {
+    implementation 'androidx.room:room-runtime:2.8.4'
+    annotationProcessor 'androidx.room:room-compiler:2.8.4'
     implementation 'com.google.zxing:core:3.5.3'
     implementation 'io.noties.markwon:core:4.6.2'
     implementation 'com.atlassian.commonmark:commonmark-ext-gfm-tables:0.13.0'

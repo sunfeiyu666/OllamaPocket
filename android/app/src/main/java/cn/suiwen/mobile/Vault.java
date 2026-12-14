@@ -42,11 +42,9 @@ final class Vault {
         data.edit().putString(name,encode(name,value)).apply();
     }
 
-    void splitHistory(String normal, String roles) throws Exception {
-        // Write both encrypted lists and retire the mixed record in one transaction.
-        data.edit().putString("history.normal",encode("history.normal",normal))
-                .putString("history.roles",encode("history.roles",roles))
-                .remove("history").apply();
+    void retireLegacy() {
+        data.edit().remove("history.normal").remove("history.roles")
+                .remove("history").remove("characters").apply();
     }
 
     String read(String name, String fallback) throws Exception {

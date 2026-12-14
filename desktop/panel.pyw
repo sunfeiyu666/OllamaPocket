@@ -78,6 +78,8 @@ class Panel:
         self.status.pack(side="right")
         self.ollama = label(body, "正在检查 Ollama…", 10)
         self.ollama.pack(anchor="w", pady=(0,12))
+        self.last_phone = label(body, "", 9)
+        self.last_phone.pack(anchor="w", pady=(0,6))
         button(body, "打开安卓安装包所在文件夹", lambda: os.startfile(str(HERE.parent))).pack(fill="x",pady=(0,12))
         self.card = tk.Frame(body, bg="white", padx=18, pady=12)
         self.card.pack(fill="x")
@@ -141,7 +143,15 @@ class Panel:
                 self.url = url
                 self.status.config(text="●  " + status)
                 self.root.title("随问  ·  电脑端  ·  " + status)
-        expired = time.monotonic() >= self.expiry
+        now = time.monotonic()
+        contact = self.session.last_contact if self.session else 0
+        if contact:
+            elapsed = int(now-contact)
+            note = "刚刚收到手机请求" if elapsed < 10 else f"上次手机请求 · {elapsed} 秒前"
+        else:
+            note = "等待已配对手机连接" if self.session else "远程连接已关闭"
+        self.last_phone.config(text=note)
+        expired = now >= self.expiry
         state = (self.url, expired, self.session)
         if state != self.rendered:
             self.rendered = state
@@ -171,6 +181,7 @@ class Panel:
         self.qr.create_image(121,121,image=self.photo)
 
     def stop(self):
+        self.expiry = 0
         if self.session:
             self.session.close()
         self.session = None

@@ -9,15 +9,17 @@ final class Persona {
     final String portrait, userPhoto, cover;
     final int avatar, player, length;
     final RoleExtras extras;
+    final boolean firstPerson;
 
     Persona(String id, String name, String personality, String background, String greeting,
             String scene, int avatar, int player, int length) {
-        this(id,name,personality,background,greeting,scene,avatar,player,length,"","","",RoleExtras.NONE);
+        this(id,name,personality,background,greeting,scene,avatar,player,length,"","","",RoleExtras.NONE,false);
     }
 
     Persona(String id, String name, String personality, String background, String greeting,
             String scene, int avatar, int player, int length, String portrait, String userPhoto, String cover,
-            RoleExtras extras) {
+            RoleExtras extras, boolean firstPerson) {
+        this.firstPerson = firstPerson;
         this.extras = extras;
         this.portrait = portrait;
         this.userPhoto = userPhoto;
@@ -38,7 +40,7 @@ final class Persona {
                 data.optString("background"), data.optString("greeting"), data.optString("scene"),
                 data.optInt("avatar"), data.optInt("player", 4), data.optInt("length", 150),
                 data.optString("portrait"), data.optString("userPhoto"), data.optString("cover"),
-                readExtras(data));
+                readExtras(data),"first".equals(data.optString("perspective")));
     }
 
     private static RoleExtras readExtras(JSONObject data) {
@@ -61,13 +63,20 @@ final class Persona {
 
     JSONObject prompt() throws JSONException {
         return new JSONObject().put("name", name).put("personality", personality)
+                .put("perspective",firstPerson?"first":"third")
                 .put("background", background).put("greeting", greeting)
                 .put("scene", scene).put("length", length);
     }
 
     Persona withLength(int target) {
         return new Persona(id,name,personality,background,greeting,scene,avatar,player,target,
-                portrait,userPhoto,cover,extras);
+                portrait,userPhoto,cover,extras,firstPerson);
+    }
+
+    String narration() {
+        return (firstPerson ? "用角色第一人称叙述动作和感受，例如：我望向窗外。" :
+                "用第三人称叙述动作和感受，例如："+name+"望向窗外。")
+                +"有人提问时先用一句“台词”直接回应，再展开描写。台词单独成段，自然使用人称，不替用户发言。";
     }
 
     JSONObject record() throws JSONException {

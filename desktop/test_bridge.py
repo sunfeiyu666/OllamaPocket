@@ -45,7 +45,8 @@ class StreamingTest(unittest.TestCase):
                     raise TimeoutError()
             for word in ("你", "好"):
                 yield bridge.pack({"message":{"content":word}})
-            yield bridge.pack({"done":True})
+            yield bridge.pack({"done":True,"eval_count":2,"eval_duration":200000000,
+                               "prompt_eval_count":7,"total_duration":300000000})
 
         from contextlib import nullcontext
         return nullcontext(tokens())
@@ -84,12 +85,41 @@ class StreamingTest(unittest.TestCase):
                         self.release.set()
                     frames.append(data)
                 self.assertTrue(frames[-1]["done"])
+                self.assertEqual(frames[-1]["metrics"]["eval_count"], 2)
                 self.assertEqual("".join(f["text"] for f in frames), "你好")
             self.assertTrue(self.call(**start)["started"])
             snap = self.call(op="poll", job=job)
             self.assertEqual((snap["thinking"], snap["text"]), ("part", "你好"))
             self.assertEqual(len(self.requests), 1)
             self.assertNotIn("thinking", self.requests[0]["messages"][0])
+
+    def test_model_parameters_and_stats(self):
+        with patch.object(bridge.DIRECT, "open", self.local):
+            self.assertEqual(self.call(op="models", client=2)["tuning"], 1)
+            args = dict(op="start", model="test", job=secrets.token_hex(16), mode="chat",
+                        messages=[{"role":"user", "content":"hello"}])
+            for invalid in ({"temperature":3}, {"top_k":True}, {"top_p":0}, {"num_predict":3073},
+                            {"num_ctx":10240}, {"repeat_penalty":0.01}, {"top_k":1.5}, []):
+                self.assertIn("error", self.call(**args, parameters=invalid))
+            params = dict(temperature=0, top_k=12, top_p=0.9, repeat_penalty=1.1, num_predict=512)
+            self.assertTrue(self.call(**args, parameters=params)["started"])
+            for _ in range(5):
+                result = self.call(op="poll", job=args["job"])
+                if result["done"]:
+                    break
+            self.assertEqual(result["metrics"]["eval_duration"], 200000000)
+            for key, value in params.items():
+                self.assertEqual(self.requests[0]["options"][key], value)
+
+    def test_pair_while_ollama_offline_and_reconnect(self):
+        with patch.object(bridge, "local_models", side_effect=ConnectionRefusedError()):
+            self.assertTrue(self.call(op="models", client=2)["offline"])
+        self.assertGreater(self.session.last_contact, 0)
+        with patch.object(bridge, "local_models", return_value=["test"]), \
+             patch.object(bridge,"thinking_support",return_value=([False,True],False)) as inspect:
+            self.assertEqual(self.call(op="models", client=2)["models"], ["test"])
+            self.assertEqual(self.call(op="models", client=2)["thinking"]["test"], [False,True])
+            self.assertEqual(inspect.call_count, 1)
 
     def test_options_and_legacy_poll(self):
         with patch.object(bridge.DIRECT, "open", self.local):
@@ -133,6 +163,23 @@ class StreamingTest(unittest.TestCase):
                     self.assertIs(payload["think"], False)
                     self.assertEqual(payload["messages"], messages)
 
+    def test_resume_after_unicode_and_bad_cursor(self):
+        job = secrets.token_hex(16)
+        generation = self.session.jobs[job] = bridge.Generation()
+        generation.append("你好🌙，朋友", "已思考💡")
+        generation.done = True
+        for cursor, expected in (([3, 4], ("，朋友","")), ([0, 1], ("你好🌙，朋友","思考💡")),
+                                 ([6, 4], ("","")), ([999, 0], ("你好🌙，朋友","已思考💡")),
+                                 ([True, -1], ("你好🌙，朋友","已思考💡"))):
+            with self.post(op="poll", job=job, stream=1, cursor=cursor) as response:
+                frames = [bridge.decrypt(self.key, "stream", line[6:].strip())
+                          for line in response if line.startswith(b"data: ")]
+            self.assertEqual(frames[0]["cursor"], list(generation.resume_cursor(cursor)))
+            self.assertEqual([f["seq"] for f in frames], [0,1])
+            self.assertTrue(all(f["id"] == self.identity for f in frames))
+            self.assertTrue(frames[-1]["done"])
+            self.assertEqual((frames[-1]["text"],frames[-1]["thinking"]),expected)
+
     def test_disconnect_during_thinking_then_stream_same_job(self):
         with patch.object(bridge.DIRECT, "open", self.local):
             job = secrets.token_hex(16)
@@ -155,8 +202,12 @@ class StreamingTest(unittest.TestCase):
             with self.post(op="poll", job=job, stream=1) as r:
                 stream = frames(r)
                 self.assertEqual(next(stream)["thinking"], "part")
+            with self.post(op="poll", job=job, stream=1, cursor=[0, 4]) as r:
+                stream = frames(r)
+                self.assertEqual(next(stream)["cursor"], [0,4])
                 self.release.set()
                 rest = list(stream)
+            self.assertEqual("".join(f["thinking"] for f in rest), "")
             self.assertTrue(rest[-1]["done"])
             self.assertEqual("".join(f["text"] for f in rest), "你好")
             self.assertEqual(len(self.requests), 1)

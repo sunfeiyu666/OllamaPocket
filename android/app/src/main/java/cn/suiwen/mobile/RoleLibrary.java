@@ -15,15 +15,13 @@ final class RoleLibrary {
     private static final String[] ICONS = {"🌌","🦊","🐱","🐳","🌿","🐼","🌙","🌸","☕","🦉","🐧","🪐"};
     private static final int[] TINTS = {0xffe4e8fc,0xffffefd9,0xfff9e7e0,0xffdef2fa,0xffe0f3eb,0xffeee9fd};
     private final MainActivity host;
-    private final Vault vault;
     private final List<Persona> roles;
     final RoleImages images;
 
     RoleLibrary(MainActivity host, Vault vault) throws Exception {
         this.host = host;
-        this.vault = vault;
         images = new RoleImages(host,vault);
-        roles = Persona.read(vault.read("characters",""));
+        roles = Persona.read(host.archive.get("characters",""));
     }
 
     private int dp(int n) { return host.dp(n); }
@@ -213,7 +211,7 @@ final class RoleLibrary {
         try {
             JSONArray data = new JSONArray();
             for (Persona role : next) data.put(role.record());
-            vault.save("characters",data.toString());
+            host.archive.put("characters",data.toString());
             roles.clear();
             roles.addAll(next);
             return true;
@@ -415,6 +413,34 @@ final class RoleLibrary {
         host.add(sheet.body,avatars,6);
         EditText name = sheet.field("名字",p.name,"角色叫什么？",32,false);
         EditText scene = sheet.field("当前场景",p.scene,"时间、地点或正在发生的事",400,true);
+        host.add(sheet.body,host.text("叙述视角",14,INK,true),12);
+        RadioGroup perspective = new RadioGroup(host);
+        perspective.setOrientation(LinearLayout.HORIZONTAL);
+        for(String label : new String[]{"第一人称","第三人称"}) {
+            RadioButton choice = new RadioButton(host);
+            choice.setId(View.generateViewId());
+            choice.setText(label);
+            choice.setTextColor(INK);
+            choice.setTextSize(15);
+            choice.setButtonTintList(android.content.res.ColorStateList.valueOf(GREEN));
+            perspective.addView(choice,new RadioGroup.LayoutParams(0,dp(46),1));
+        }
+        host.add(sheet.body,perspective,4);
+        int firstId = perspective.getChildAt(0).getId();
+        TextView sample = host.text("",13,MUTED,false);
+        host.add(sheet.body,sample,0);
+        Runnable preview = () -> {
+            String who=perspective.getCheckedRadioButtonId()==firstId?"我":
+                    (value(name).isEmpty()?"角色":value(name));
+            sample.setText(who+"推开窗，望向夜空。“今晚的星星真亮。”");
+        };
+        perspective.setOnCheckedChangeListener((group,id)->preview.run());
+        name.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
+            public void onTextChanged(CharSequence s,int start,int before,int count) { preview.run(); }
+            public void afterTextChanged(Editable value) {}
+        });
+        perspective.check(perspective.getChildAt(p.firstPerson?0:1).getId());
         EditText length = sheet.field("每次回复的目标字数（20–1000）",String.valueOf(p.length),"150",4,false);
         length.setInputType(InputType.TYPE_CLASS_NUMBER);
         EditText traits = sheet.field("性格",p.personality,"性格特点、说话习惯",400,true);
@@ -464,7 +490,8 @@ final class RoleLibrary {
                 return;
             }
             Persona updated = new Persona(p.id,title,value(traits),value(background),value(opening),
-                    value(scene),selected[0],selected[1],target,files[0],files[1],files[2],extras[0]);
+                    value(scene),selected[0],selected[1],target,files[0],files[1],files[2],extras[0],
+                    perspective.getCheckedRadioButtonId()==firstId);
             if (!local && !save(p,updated)) return;
             sheet.dialog.dismiss();
             if (local) host.applyRole(updated);

@@ -178,7 +178,7 @@ final class HistoryPanel extends LinearLayout {
                     String name = field.getText().toString().trim();
                     if (!name.isEmpty() && host.history.contains(conversation)) {
                         conversation.name = name;
-                        host.persist();
+                        host.persist(conversation);
                         refresh();
                     }
                 }).show();
@@ -204,6 +204,8 @@ final class HistoryPanel extends LinearLayout {
         header.addView(host.icon(R.drawable.ic_close, "关闭设置", INK, v -> sheet.dismiss()), dp(48), dp(48));
         host.add(box, header, 0);
         option(box, sheet, "切换模型", R.drawable.ic_layers, false, host::chooseModel);
+        option(box, sheet, "模型参数与性能", R.drawable.ic_settings, false, host::tune);
+        option(box, sheet, "备份与恢复", R.drawable.ic_copy, false, host::backupMenu);
         Switch pace = new Switch(host);
         pace.setText("逐字显示回答");
         pace.setTextColor(INK);

@@ -1,6 +1,7 @@
 """Private, encrypted chat gateway. Only the local Ollama API is a model source."""
 import base64
 import collections
+import concurrent.futures
 import hashlib
 import hmac
 import http.client
@@ -105,6 +106,7 @@ class Generation:
         self.error = ""
         self.stopped = threading.Event()
         self.last_seen = time.monotonic()
+        self.metrics = {}
 
     def append(self, content, thinking):
         if content or thinking:
@@ -143,6 +145,9 @@ class Generation:
                             content = "" if guard else pending
                         self.append(content, thinking)
                         if event.get("done"):
+                            self.metrics = {k: event[k] for k in ("eval_count", "eval_duration",
+                                            "prompt_eval_count", "load_duration", "total_duration")
+                                            if type(event.get(k)) is int and event[k] >= 0}
                             return
                 if not retry:
                     if not self.stopped.is_set():
@@ -164,11 +169,19 @@ class Generation:
             before = len(self.text) + len(self.thinking)
             if not self.done and not immediate:
                 self.condition.wait_for(lambda: self.done or len(self.text) + len(self.thinking) > before, 6)
-            return {"text": self.text, "thinking": self.thinking, "done": self.done, "error": self.error}
+            return {"text": self.text, "thinking": self.thinking, "done": self.done,
+                    "error": self.error, "metrics": self.metrics if self.done else {}}
 
-    def deltas(self):
+    def resume_cursor(self, cursor):
+        with self.condition:
+            if (isinstance(cursor, list) and len(cursor) == 2
+                    and all(type(v) is int and v >= 0 for v in cursor)
+                    and cursor[0] <= len(self.text) and cursor[1] <= len(self.thinking)):
+                return tuple(cursor)
+            return 0, 0
+
+    def deltas(self, answer=0, thought=0):
         # Flush the first token immediately. Coalesce fast tokens in a short window.
-        answer = thought = 0
         while True:
             with self.condition:
                 self.last_seen = time.monotonic()
@@ -177,6 +190,8 @@ class Generation:
                 end = self.done or self.stopped.is_set()
                 frame = {"text": self.text[answer:], "thinking": self.thinking[thought:],
                          "done": end, "error": self.error}
+                if end:
+                    frame["metrics"] = self.metrics
                 answer, thought = len(self.text), len(self.thinking)
             yield frame
             if end:
@@ -191,6 +206,9 @@ class Session:
         self.lock = threading.Lock()
         self.seen = {}
         self.modes = {}
+        self.modes_until = 0
+        self.model_lock = threading.Lock()
+        self.last_contact = 0
         self.warming = threading.Lock()
         self.jobs = {}
         self.limit = collections.deque()
@@ -223,21 +241,36 @@ class Session:
                 raise ValueError()
             self.seen[nonce] = msg["ts"] + 180
             self.limit.append(now)
+            self.last_contact = time.monotonic()
         return msg
+
+    def model_info(self, models):
+        with self.model_lock:
+            if time.monotonic() < self.modes_until and set(self.modes) == set(models):
+                return self.modes
+            def inspect(name):
+                try:
+                    return thinking_support(name)
+                except (OSError, ValueError, http.client.HTTPException):
+                    return None
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                modes = dict(zip(models, pool.map(inspect, models)))
+            self.modes = {k: v for k, v in modes.items() if v is not None}
+            self.modes_until = time.monotonic() + 60
+            return self.modes
 
     def handle(self, msg):
         op = msg.get("op")
         if op == "models":
-            models = local_models()
-            modes = {}
-            for name in models:
-                try:
-                    modes[name] = thinking_support(name)
-                except (OSError, ValueError):
-                    continue
-            self.modes = modes
+            try:
+                models = local_models()
+            except (OSError, ValueError, http.client.HTTPException):
+                if msg.get("client") == 2:
+                    return {"models": [], "offline": True, "tuning": 1}
+                raise
+            modes = self.model_info(models)
             return {"models": models, "thinking": {k: v[0] for k, v in modes.items()},
-                    "stream": 1, "resume": True, "roles": 1}
+                    "stream": 1, "resume": True, "roles": 1, "tuning": 1}
         if op == "warm":
             model = msg.get("model")
             if not isinstance(model, str) or model not in local_models():
@@ -268,7 +301,7 @@ class Session:
             return {"done": True}
         if op == "poll" and job:
             if msg.get("stream") == 1:
-                # Replay one full snapshot, then continue with encrypted deltas.
+                # A validated cursor skips data already acknowledged by this phone.
                 # A resume request can never create a second generation.
                 LOG.info("Resuming existing stream")
                 return {"started": True}
@@ -298,6 +331,17 @@ class Session:
             except ValueError as error:
                 return {"error": str(error)}
             payload.update(messages=clean, options=options)
+        overrides = msg.get("parameters", {})
+        limits = {"temperature": (0, 2), "top_p": (0.01, 1), "top_k": (1, 100),
+                  "repeat_penalty": (0.5, 2), "num_predict": (128, 3072)}
+        if not isinstance(overrides, dict):
+            return {"error": "模型参数格式错误"}
+        for name, value in overrides.items():
+            if (name not in limits or type(value) not in (float, int)
+                    or not limits[name][0] <= value <= limits[name][1]
+                    or (name in ("top_k", "num_predict") and type(value) is not int)):
+                return {"error": "模型参数超出范围，请恢复默认设置"}
+            payload["options"][name] = value
         if msg.get("warm") is True:
             payload["keep_alive"] = "15m"
         if "think" in msg:
@@ -390,12 +434,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         chunk(b": ready\n\n")
         initial = 0
-        if msg.get("ack") is True:
+        resume = msg.get("op") == "poll" and "cursor" in msg
+        cursor = job.resume_cursor(msg.get("cursor")) if resume else (0, 0)
+        if msg.get("ack") is True or resume:
             # Establish job ownership even during a long model cold start.
             ack = {"id": msg["id"], "seq": 0, "text": "", "thinking": "", "done": False}
+            if resume:
+                ack["cursor"] = cursor
             chunk(b"data: " + encrypt(session.key, "stream", ack) + b"\n\n")
             initial = 1
-        for seq, frame in enumerate(job.deltas(), initial):
+        for seq, frame in enumerate(job.deltas(*cursor), initial):
             if session.closed.is_set():
                 return
             frame.update(id=msg["id"], seq=seq)
@@ -436,7 +484,7 @@ def connect_tunnel(port):
         "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
         "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "PreferredAuthentications=none",
         "-o", "ConnectTimeout=15", "-o", "ExitOnForwardFailure=yes",
-        "-o", "ServerAliveInterval=8", "-o", "ServerAliveCountMax=2",
+        "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
         "-R", f"80:127.0.0.1:{port}", "nokey@localhost.run", "--", "--output", "json"
     ], cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NO_WINDOW, text=True, errors="replace")

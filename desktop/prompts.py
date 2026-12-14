@@ -35,15 +35,23 @@ class PromptBuilder:
             length = profile.get("length", 150)
             if not name or type(length) is not int or not 20 <= length <= 1000:
                 raise ValueError("请检查角色名和回复字数")
+            perspective = profile.get("perspective")
+            if perspective not in (None, "first", "third"):
+                raise ValueError("请检查叙述视角")
+            narration = ""
+            if perspective == "first":
+                narration = "动作和旁白采用角色第一人称，用「我」指代角色自身。"
+            elif perspective == "third":
+                narration = f"动作和旁白采用第三人称，用「{name}」或第三人称代词指代角色。"
             system = (
                 f"你正在与用户进行虚构角色扮演。你扮演{name}，始终以这个角色的身份自然回应。\n"
                 f"性格：{fields['personality']}\n背景：{fields['background']}\n"
                 f"对话最初你说过：{fields['greeting']}\n"
                 "承接已经发生的情节，不重复开场白，不替用户决定言行。"
-                "只输出角色的台词和必要的动作，用单个星号包住动作，例如 *抬头看向窗外*。"
+                f"{narration}角色说出口的台词用中文双引号包住，台词内自然使用人称。"
                 "不要添加角色名前缀、解释设定或用助手身份开场。")
             reminder = (f"你仍是{name}。当前场景：{fields['scene'] or '延续最近的情节'}。"
-                        f"本轮用约{length}个汉字自然回复，保持角色的语气。")
+                        f"本轮用约{length}个汉字自然回复，保持角色的语气。{narration}")
         latest = clean[-1]
         budget = cls.CONTEXT - 3072 - 160
         for text in (system, reminder, latest["content"]):

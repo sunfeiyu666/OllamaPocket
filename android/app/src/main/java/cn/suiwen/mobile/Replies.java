@@ -5,7 +5,7 @@ import android.content.*;
 import android.net.Uri;
 import android.text.Spannable;
 import android.text.Spanned;
-import android.text.style.ForegroundColorSpan;
+import android.text.SpannableStringBuilder;
 import android.text.style.ReplacementSpan;
 import android.widget.*;
 import io.noties.markwon.*;
@@ -126,17 +126,30 @@ final class Replies {
         }
     }
 
-    private static void styleRoleText(Spannable text, boolean preview) {
+    private static void styleRoleText(SpannableStringBuilder text, boolean preview, int width, TextPaint paint) {
         // Markwon already consumed the Markdown markers. Remove its typography as well,
         // so both *actions* and unmarked narration use the same body style.
         for (EmphasisSpan span : text.getSpans(0,text.length(),EmphasisSpan.class)) text.removeSpan(span);
         for (StrongEmphasisSpan span : text.getSpans(0,text.length(),StrongEmphasisSpan.class)) text.removeSpan(span);
+        java.util.List<int[]> ranges = new java.util.ArrayList<>();
         RoleDialogue.visit(text,preview,(start,end) -> {
             if (text.getSpans(start,end,CodeSpan.class).length != 0
                     || text.getSpans(start,end,CodeBlockSpan.class).length != 0
                     || text.getSpans(start,end,ReplacementSpan.class).length != 0) return;
-            text.setSpan(new ForegroundColorSpan(MainActivity.GREEN),start,end,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            ranges.add(new int[]{start,end});
         });
+        // Work backwards so inserted paragraph breaks do not invalidate earlier offsets.
+        for(int i=ranges.size()-1;i>=0;i--) {
+            int start=ranges.get(i)[0], end=ranges.get(i)[1];
+            String words=text.subSequence(start,end).toString();
+            int after=end;
+            while(after<text.length() && text.charAt(after)==' ') after++;
+            text.replace(end,after,after<text.length() && text.charAt(after)!='\n'?"\n":"");
+            text.setSpan(new DialogueBox(words,width,paint),start,end,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            int before=start;
+            while(before>0 && text.charAt(before-1)==' ') before--;
+            text.replace(before,start,before>0 && text.charAt(before-1)!='\n'?"\n":"");
+        }
     }
 
     // Keep one parse in flight and only the most recent pending snapshot per message.
@@ -184,8 +197,12 @@ final class Replies {
             Spanned result;
             try {
                 result = markwon.toMarkdown(markup.prepare(source, preview));
-                android.text.Spannable formatted = android.text.SpannableString.valueOf(result);
-                if (role) styleRoleText(formatted, preview);
+                Spannable formatted;
+                if (role) {
+                    SpannableStringBuilder styled = new SpannableStringBuilder(result);
+                    styleRoleText(styled,preview,width,paint);
+                    formatted=styled;
+                } else formatted=android.text.SpannableString.valueOf(result);
                 MathSpan.measureAll(formatted, width, paint, false);
                 // Keep paragraph breaks, but reduce the empty line height on small displays.
                 for (int i = 1; i < formatted.length(); i++) {
